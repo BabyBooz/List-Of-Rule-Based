@@ -8,8 +8,8 @@ from pyvi import ViTokenizer
 import uvicorn
 from qdrant_client import QdrantClient
 from qdrant_client.models import VectorParams, Distance, PointStruct
+from elasticsearch import Elasticsearch
 from rapidfuzz import fuzz
-import numpy as np
 
 # ==== Tiền xử lý tiếng Việt ====
 def vi_preprocess(text):
@@ -20,9 +20,36 @@ def vi_preprocess(text):
     text = ViTokenizer.tokenize(text)
     return text.strip()
 
-# ==== Đọc dữ liệu từ Excel và lưu vào Qdrant nếu chưa có ====
-def upload_patterns_to_qdrant(excel_path, collection_name, model, qdrant_host="localhost", qdrant_port=6333):
+def is_meaningful(text):
+    text = text.strip()
+    if re.fullmatch(r'[^a-zA-Zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễ'
+                    r'ìíịỉĩòóọỏõôồốộổỗơờớợởỡ'
+                    r'ùúụủũưừứựữỳýỵỷỹđ\s]+', text):
+        return False
+    if text.isdigit():
+        return False
+    if len(set(text)) == 1:
+        return False
+    return len(re.findall(r'[a-zA-Zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễ'
+                          r'ìíịỉĩòóọỏõôồốộổỗơờớợởỡ'
+                          r'ùúụủũưừứựữỳýỵỷỹđ]', text)) >= 3
+
+def fallback_response(client, collection_name):
+    result = client.scroll(collection_name, limit=100)[0]
+    for point in result:
+        if point.payload.get('pattern', '') == '(.*)':
+            return point.payload.get('answer')
+    return "Xin lỗi, tôi chưa hiểu ý bạn. Bạn có thể diễn đạt lại không?"
+
+# ==== Đọc dữ liệu từ Excel và lưu vào Qdrant & Elasticsearch ====
+def upload_patterns_to_qdrant_and_elastic(
+    excel_path, collection_name, model, es_index,
+    qdrant_host="localhost", qdrant_port=6333, es_host="localhost", es_port=9200
+):
     client = QdrantClient(host=qdrant_host, port=qdrant_port)
+    es = Elasticsearch([f"http://{es_host}:{es_port}"])
+    if not es.indices.exists(index=es_index):
+        es.indices.create(index=es_index)
     df = pd.read_excel(excel_path)
     df = df.dropna(subset=['question', 'answer'])
     patterns_list = []
@@ -31,15 +58,15 @@ def upload_patterns_to_qdrant(excel_path, collection_name, model, qdrant_host="l
         for pattern in patterns:
             if pattern:
                 pattern_processed = vi_preprocess(pattern)
-                patterns_list.append({
-                    'pattern': pattern,
-                    'pattern_processed': pattern_processed,
-                    'answer': row['answer']
-                })
-    # Tạo embedding
+                doc = {
+                    "pattern": pattern,
+                    "pattern_processed": pattern_processed,
+                    "answer": row['answer']
+                }
+                patterns_list.append(doc)
+                es.index(index=es_index, document=doc)
     questions_for_embedding = [p['pattern_processed'] for p in patterns_list]
     embeddings = model.encode(questions_for_embedding)
-    # Tạo collection nếu chưa có
     if not client.collection_exists(collection_name):
         client.create_collection(
             collection_name=collection_name,
@@ -48,7 +75,6 @@ def upload_patterns_to_qdrant(excel_path, collection_name, model, qdrant_host="l
                 distance=Distance.COSINE
             )
         )
-    # Lưu vào Qdrant
     points = []
     for i, (p, emb) in enumerate(zip(patterns_list, embeddings)):
         points.append(PointStruct(
@@ -65,8 +91,8 @@ def upload_patterns_to_qdrant(excel_path, collection_name, model, qdrant_host="l
         points=points,
         wait=True
     )
-    print(f"Đã upload {len(points)} patterns vào Qdrant!")
-    return client
+    print(f"Đã upload {len(points)} patterns vào Qdrant & Elasticsearch!")
+    return client, es
 
 # ==== Lấy patterns từ Qdrant ====
 def load_patterns_from_qdrant(client, collection_name, limit=10000):
@@ -84,41 +110,41 @@ def load_patterns_from_qdrant(client, collection_name, limit=10000):
         print(f"❌ Lỗi khi load patterns từ Qdrant: {e}")
     return patterns_list
 
-def is_meaningful(text):
-    text = text.strip()
-    if re.fullmatch(r'[^a-zA-Zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễ'
-                    r'ìíịỉĩòóọỏõôồốộổỗơờớợởỡ'
-                    r'ùúụủũưừứựửữỳýỵỷỹđ\s]+', text):
-        return False
-    if text.isdigit():
-        return False
-    if len(set(text)) == 1:
-        return False
-    return len(re.findall(r'[a-zA-Zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễ'
-                          r'ìíịỉĩòóọỏõôồốộổỗơờớợởỡ'
-                          r'ùúụủũưừứựữỳýỵỷỹđ]', text)) >= 3
+# ==== Search Elasticsearch ====
+def search_elasticsearch(user_input, es, es_index, top_k=10):
+    query = {
+        "multi_match": {
+            "query": user_input,
+            "fields": ["pattern", "pattern_processed"],
+            "fuzziness": "AUTO"
+        }
+    }
+    res = es.search(index=es_index, query=query, size=top_k)
+    results = []
+    for hit in res["hits"]["hits"]:
+        results.append({
+            "pattern_processed": hit["_source"]["pattern_processed"],
+            "answer": hit["_source"]["answer"],
+            "score_es": hit["_score"]
+        })
+    return results
 
-def fallback_response(client, collection_name):
-    result = client.scroll(collection_name, limit=100)[0]
-    for point in result:
-        if point.payload.get('pattern', '') == '(.*)':
-            return point.payload.get('answer')
-    return "Xin lỗi, tôi chưa hiểu ý bạn. Bạn có thể diễn đạt lại không?"
-
-# ==== Hybrid Matching: Fuzzy, Keyword, Semantic (Qdrant) ====
-def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_each=10, semantic_threshold=0.7):
+# ==== Hybrid Matching: Fuzzy, Keyword, Semantic (Qdrant) + Lexical (Elasticsearch) ====
+def hybrid_matching_qdrant(
+    user_input, client, collection_name, model, es, es_index,
+    top_k_each=10, semantic_threshold=0.7, hybrid_threshold=0.7  # <-- ngưỡng điểm tổng hợp
+):
     if not is_meaningful(user_input):
         return fallback_response(client, collection_name)
 
     user_input_p = vi_preprocess(user_input)
     user_words = set(user_input_p.split())
 
-    # ==== 1. Lấy patterns từ Qdrant ====
     patterns_list = load_patterns_from_qdrant(client, collection_name, limit=10000)
     if not patterns_list:
         return fallback_response(client, collection_name)
 
-    # ==== 2. Fuzzy + Keyword Overlap Matching ====
+    # Fuzzy + Keyword Overlap Matching
     fuzzy_candidates = []
     for p in patterns_list:
         pattern_p = p["pattern_processed"]
@@ -130,7 +156,7 @@ def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_eac
     fuzzy_candidates.sort(key=lambda x: x[0], reverse=True)
     top_fuzzy = fuzzy_candidates[:top_k_each]
 
-    # ==== 3. Semantic Search từ Qdrant ====
+    # Semantic Search từ Qdrant
     input_emb = model.encode([user_input_p])[0].tolist()
     semantic_hits = client.search(
         collection_name=collection_name,
@@ -146,23 +172,25 @@ def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_eac
                 "answer": hit.payload.get("answer", "")
             })
 
-    # ==== 4. Gộp hai danh sách + Loại trùng ====
+    # Lexical Search từ Elasticsearch
+    top_lexical = search_elasticsearch(user_input, es, es_index, top_k_each)
+
+    # Gộp ba danh sách + Loại trùng
     seen = set()
     combined = []
 
-    # Add fuzzy candidates
     for score, p in top_fuzzy:
-        key = p["pattern"]
+        key = p["pattern_processed"]
         if key not in seen:
             seen.add(key)
             combined.append({
                 "pattern_processed": p["pattern_processed"],
                 "answer": p["answer"],
                 "score_fuzzy": score,
-                "score_semantic": 0  # chưa tính
+                "score_semantic": 0,
+                "score_es": 0
             })
 
-    # Add semantic candidates
     for sem in top_semantic:
         key = sem["pattern_processed"]
         if key not in seen:
@@ -171,23 +199,47 @@ def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_eac
                 "pattern_processed": key,
                 "answer": sem["answer"],
                 "score_fuzzy": 0,
-                "score_semantic": sem["score"]
+                "score_semantic": sem["score"],
+                "score_es": 0
             })
         else:
-            # Nếu đã tồn tại từ fuzzy, cập nhật thêm điểm semantic
             for c in combined:
                 if c["pattern_processed"] == key:
                     c["score_semantic"] = sem["score"]
                     break
 
+    for lex in top_lexical:
+        key = lex["pattern_processed"]
+        if key not in seen:
+            seen.add(key)
+            combined.append({
+                "pattern_processed": key,
+                "answer": lex["answer"],
+                "score_fuzzy": 0,
+                "score_semantic": 0,
+                "score_es": lex["score_es"]
+            })
+        else:
+            for c in combined:
+                if c["pattern_processed"] == key:
+                    c["score_es"] = lex["score_es"]
+                    break
+
     if not combined:
         return fallback_response(client, collection_name)
 
-    # ==== 5. Tính điểm tổng hợp và chọn tốt nhất ====
+    # Tính điểm tổng hợp và chọn tốt nhất, kiểm tra ngưỡng
     for c in combined:
-        c["hybrid_score"] = (c["score_fuzzy"] + c["score_semantic"]) / 2
+        c["hybrid_score"] = (
+            c["score_fuzzy"] +
+            c["score_semantic"] +
+            (c["score_es"] / 10)
+        ) / 3
 
     combined.sort(key=lambda x: x["hybrid_score"], reverse=True)
+
+    if combined[0]["hybrid_score"] < hybrid_threshold:
+        return fallback_response(client, collection_name)
     return combined[0]["answer"]
 
 # ==== FastAPI API ====
@@ -204,19 +256,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ==== Khởi tạo model, upload data vào Qdrant (chạy 1 lần khi start) ====
+# ==== Khởi tạo model, upload data vào Qdrant & Elasticsearch ====
 semantic_model = SentenceTransformer("VoVanPhuc/sup-SimCSE-VietNamese-phobert-base")
 collection_name = "chatbot_patterns"
-client = upload_patterns_to_qdrant(
+es_index = "chatbot_patterns"
+
+client, es = upload_patterns_to_qdrant_and_elastic(
     excel_path='data/data_test.xlsx',
     collection_name=collection_name,
-    model=semantic_model
+    model=semantic_model,
+    es_index=es_index
 )
 
 @app.post("/")
 async def chatbot_api(request: QueryRequest):
     user_input = request.chatInput
-    response = hybrid_matching_qdrant(user_input, client, collection_name, semantic_model)
+    response = hybrid_matching_qdrant(
+        user_input, client, collection_name, semantic_model, es, es_index
+    )
     return {"output": response}
 
 if __name__ == "__main__":
