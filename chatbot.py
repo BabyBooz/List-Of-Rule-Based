@@ -12,11 +12,11 @@ from elasticsearch import Elasticsearch
 from rapidfuzz import fuzz
 
 import unicodedata
-from underthesea import word_tokenize, pos_tag
 
+# Danh sách stopwords tiếng Việt (cần mở rộng thêm)
 VI_STOPWORDS = set([
     "và", "là", "của", "có", "cho", "một", "các", "những", "được", "với", "trong", "khi", "đã", "này", "thì", "lại"
-    # ... add more stopwords
+    # ... thêm stopwords nếu cần
 ])
 
 def normalize_unicode(text):
@@ -31,16 +31,14 @@ def remove_diacritics(text):
 def remove_stopwords(tokens):
     return [w for w in tokens if w not in VI_STOPWORDS]
 
-def vi_preprocess(text, remove_diacritics_flag=False, keep_pos=None):
+def vi_preprocess(text, remove_diacritics_flag=False):
     text = normalize_unicode(text)
     text = text.lower().strip()
     text = re.sub(r"[-./,;:!?()\[\]{}'\"\\|@#$%^&*+=~`<>]", " ", text)
     text = re.sub(r'[^\w\s]', '', text)
     text = re.sub(r'\s+', ' ', text)
-    tokens = word_tokenize(text, format="text").split()
-    if keep_pos:
-        tagged = pos_tag(' '.join(tokens))
-        tokens = [w for w, pos in tagged if pos in keep_pos]
+    text = ViTokenizer.tokenize(text)
+    tokens = text.split()
     tokens = remove_stopwords(tokens)
     text = ' '.join(tokens)
     if remove_diacritics_flag:
