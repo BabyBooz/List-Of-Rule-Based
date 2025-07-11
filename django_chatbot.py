@@ -47,9 +47,17 @@ def vi_preprocess(text):
 # ==== Đọc dữ liệu từ Excel và lưu vào Qdrant nếu chưa có ====
 def upload_patterns_to_qdrant(excel_path, collection_name, model, qdrant_host="localhost", qdrant_port=6333):
     client = QdrantClient(host=qdrant_host, port=qdrant_port)
+
+    # Kiểm tra collection đã tồn tại chưa
+    if client.collection_exists(collection_name):
+        print(f"Collection '{collection_name}' đã tồn tại, bỏ qua việc upload dữ liệu.")
+        return client
+
+    print("Đang đọc dữ liệu từ Excel...")
     df = pd.read_excel(excel_path)
     df = df.dropna(subset=['question', 'answer'])
     patterns_list = []
+
     for _, row in df.iterrows():
         patterns = [p.strip() for p in str(row['question']).split('|')]
         for pattern in patterns:
@@ -61,34 +69,50 @@ def upload_patterns_to_qdrant(excel_path, collection_name, model, qdrant_host="l
                     'answer': row['answer']
                 })
 
+    print(f"Tổng số patterns: {len(patterns_list)}")
+
     # Tạo embedding
+    print("Đang tạo embeddings...")
     questions_for_embedding = [p['pattern_processed'] for p in patterns_list]
     embeddings = model.encode(questions_for_embedding)
 
-    # Tạo collection nếu chưa có
-    if not client.collection_exists(collection_name):
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(
-                size=embeddings.shape[1],
-                distance=Distance.COSINE
-            )
+    # Tạo collection
+    print("Đang tạo collection...")
+    client.create_collection(
+        collection_name=collection_name,
+        vectors_config=VectorParams(
+            size=embeddings.shape[1],
+            distance=Distance.COSINE
         )
+    )
 
-    # Lưu vào Qdrant
-    points = []
-    for i, pattern_data in enumerate(patterns_list):
-        points.append(PointStruct(
-            id=i,
-            vector=embeddings[i].tolist(),
-            payload={
-                'pattern': pattern_data['pattern'],
-                'pattern_processed': pattern_data['pattern_processed'],
-                'answer': pattern_data['answer']
-            }
-        ))
+    # Chia nhỏ dữ liệu để upload (batch size = 1000)
+    batch_size = 1000
+    total_batches = (len(patterns_list) + batch_size - 1) // batch_size
 
-    client.upsert(collection_name=collection_name, points=points)
+    print(f"Đang upload dữ liệu theo {total_batches} batch...")
+
+    for i in range(0, len(patterns_list), batch_size):
+        batch_patterns = patterns_list[i:i + batch_size]
+        batch_embeddings = embeddings[i:i + batch_size]
+
+        points = []
+        for j, pattern_data in enumerate(batch_patterns):
+            points.append(PointStruct(
+                id=i + j,
+                vector=batch_embeddings[j].tolist(),
+                payload={
+                    'pattern': pattern_data['pattern'],
+                    'pattern_processed': pattern_data['pattern_processed'],
+                    'answer': pattern_data['answer']
+                }
+            ))
+
+        client.upsert(collection_name=collection_name, points=points)
+        batch_num = (i // batch_size) + 1
+        print(f"Hoàn thành batch {batch_num}/{total_batches}")
+
+    print("Upload dữ liệu hoàn tất!")
     return client
 
 # ==== Tìm kiếm bằng Fuzzy + Semantic với Qdrant ====
