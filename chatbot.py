@@ -79,8 +79,15 @@ def spacy_phrase_match(user_input):
     return matched_phrases
 
 # ==== Hybrid Matching Pipeline ====
-def hybrid_matching(user_input, patterns_list, tfidf_matcher):
+def hybrid_matching(user_input, patterns_list, tfidf_matcher,
+                   tfidf_threshold=0.4,
+                   keyword_overlap_threshold=0.5,
+                   spacy_min_match_length=3):
     user_input_p = vi_preprocess(user_input)
+
+    # Kiểm tra độ dài input tối thiểu
+    if len(user_input_p.strip()) < 2:
+        return "Xin lỗi, tôi chưa hiểu ý bạn. Bạn có thể diễn đạt lại không?"
 
     # 1. Wildcard Matching (trên pattern gốc, có thể chứa * ?)
     for p in patterns_list:
@@ -88,22 +95,24 @@ def hybrid_matching(user_input, patterns_list, tfidf_matcher):
             if wildcard_match(user_input, p['pattern']):
                 return p['answer']
 
-    # 2. spaCy PhraseMatcher (trên pattern_processed)
+    # 2. spaCy PhraseMatcher (trên pattern_processed) - thêm threshold độ dài
     matches = spacy_phrase_match(user_input_p)
     if matches:
         for m in matches:
-            for p in patterns_list:
-                if m.lower() == p['pattern_processed']:
-                    return p['answer']
+            # Chỉ chấp nhận match nếu độ dài đủ lớn
+            if len(m.strip()) >= spacy_min_match_length:
+                for p in patterns_list:
+                    if m.lower() == p['pattern_processed']:
+                        return p['answer']
 
-    # 3. TF-IDF + Cosine Similarity
+    # 3. TF-IDF + Cosine Similarity - tăng threshold
     tfidf_results = tfidf_matcher.match(user_input_p)
-    if tfidf_results and tfidf_results[0]['score_tfidf'] > 0.3:
+    if tfidf_results and tfidf_results[0]['score_tfidf'] > tfidf_threshold:
         for p in patterns_list:
             if tfidf_results[0]['pattern_processed'] == p['pattern_processed']:
                 return p['answer']
 
-    # 4. Keyword Overlap
+    # 4. Keyword Overlap - tăng threshold
     best_score = 0
     best_answer = None
     for p in patterns_list:
@@ -111,8 +120,16 @@ def hybrid_matching(user_input, patterns_list, tfidf_matcher):
         if score > best_score:
             best_score = score
             best_answer = p['answer']
-    if best_score > 0.4:
-        return best_answer
+
+    # Chỉ trả về nếu score vượt threshold và có ít nhất 2 từ khớp
+    if best_score > keyword_overlap_threshold:
+        user_words = set(user_input_p.split())
+        for p in patterns_list:
+            if keyword_overlap_score(user_input_p, p['pattern_processed']) == best_score:
+                pattern_words = set(p['pattern_processed'].split())
+                overlap = user_words & pattern_words
+                if len(overlap) >= 2:  # Ít nhất 2 từ khớp
+                    return best_answer
 
     return "Xin lỗi, tôi chưa hiểu ý bạn. Bạn có thể diễn đạt lại không?"
 
