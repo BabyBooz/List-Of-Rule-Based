@@ -10,8 +10,6 @@ from qdrant_client.models import VectorParams, Distance, PointStruct
 from elasticsearch import Elasticsearch
 from rapidfuzz import fuzz
 from underthesea import word_tokenize
-from chatterbot import ChatBot
-from chatterbot.trainers import ListTrainer
 
 # Vietnamese stopwords
 VI_STOPWORDS = {"và", "là", "của", "có", "cho", "một", "các", "những", "được", "với", "trong", "khi", "đã", "này", "thì", "lại"}
@@ -32,13 +30,8 @@ def is_meaningful(text):
         return False
     return len(re.findall(r'[a-zA-Zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựữỳýỵỷỹđ]', text)) >= 3
 
-def fallback_response(chatterbot_instance=None, user_input=""):
-    """Phản hồi dự phòng"""
-    if chatterbot_instance and user_input:
-        try:
-            return str(chatterbot_instance.get_response(user_input))
-        except:
-            pass
+def fallback_response():
+    """Phản hồi dự phòng đơn giản"""
     return "Xin lỗi, tôi chưa hiểu ý bạn. Bạn có thể diễn đạt lại không?"
 
 def upload_patterns_to_qdrant_and_elastic(excel_path, collection_name, model, es_index):
@@ -86,17 +79,17 @@ def search_elasticsearch(user_input, es, es_index, top_k=10):
     res = es.search(index=es_index, query=query, size=top_k)
     return [{"pattern_processed": hit["_source"]["pattern_processed"], "answer": hit["_source"]["answer"], "score_es": hit["_score"]} for hit in res["hits"]["hits"]]
 
-def hybrid_matching_with_chatterbot(user_input, client, collection_name, model, es, es_index, chatterbot_instance, top_k_each=10, semantic_threshold=0.7, hybrid_threshold=0.7):
-    """Hybrid matching với ChatterBot integration"""
+def hybrid_matching(user_input, client, collection_name, model, es, es_index, top_k_each=10, semantic_threshold=0.7, hybrid_threshold=0.7):
+    """Hybrid matching đơn giản"""
     if not is_meaningful(user_input):
-        return fallback_response(chatterbot_instance, user_input)
+        return fallback_response()
 
     user_input_p = vi_preprocess(user_input)
     user_words = set(user_input_p.split())
     patterns_list = load_patterns_from_qdrant(client, collection_name, limit=10000)
 
     if not patterns_list:
-        return fallback_response(chatterbot_instance, user_input)
+        return fallback_response()
 
     # Fuzzy + Keyword matching
     fuzzy_candidates = []
@@ -152,7 +145,7 @@ def hybrid_matching_with_chatterbot(user_input, client, collection_name, model, 
                     break
 
     if not combined:
-        return fallback_response(chatterbot_instance, user_input)
+        return fallback_response()
 
     # Calculate hybrid score
     for c in combined:
@@ -160,23 +153,11 @@ def hybrid_matching_with_chatterbot(user_input, client, collection_name, model, 
 
     combined.sort(key=lambda x: x["hybrid_score"], reverse=True)
 
-    # Use ChatterBot if score is low
+    # Sử dụng fallback nếu điểm số thấp
     if combined[0]["hybrid_score"] < hybrid_threshold:
-        return fallback_response(chatterbot_instance, user_input)
+        return fallback_response()
 
     return combined[0]["answer"]
-
-def initialize_chatterbot():
-    """Khởi tạo ChatterBot"""
-    try:
-        chatbot = ChatBot("VietNamese_Chatbot", storage_adapter='chatterbot.storage.SQLStorageAdapter', database_uri='sqlite:///database.sqlite3')
-        trainer = ListTrainer(chatbot)
-        trainer.train(["Xin chào", "Xin chào! Tôi có thể giúp gì cho bạn?", "Cảm ơn", "Không có gì!", "Tạm biệt", "Tạm biệt! Chúc bạn một ngày tốt lành!"])
-        print("✅ ChatterBot initialized!")
-        return chatbot
-    except Exception as e:
-        print(f"❌ ChatterBot error: {e}")
-        return None
 
 # FastAPI setup
 class QueryRequest(BaseModel):
@@ -191,12 +172,11 @@ semantic_model = SentenceTransformer("VoVanPhuc/sup-SimCSE-VietNamese-phobert-ba
 collection_name = "chatbot_patterns"
 es_index = "chatbot_patterns"
 
-chatterbot_instance = initialize_chatterbot()
 client, es = upload_patterns_to_qdrant_and_elastic('data/data_test.xlsx', collection_name, semantic_model, es_index)
 
 @app.post("/")
 async def chatbot_api(request: QueryRequest):
-    response = hybrid_matching_with_chatterbot(request.chatInput, client, collection_name, semantic_model, es, es_index, chatterbot_instance)
+    response = hybrid_matching(request.chatInput, client, collection_name, semantic_model, es, es_index)
     return {"output": response}
 
 if __name__ == "__main__":
