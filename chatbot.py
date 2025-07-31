@@ -86,9 +86,9 @@ def load_patterns_from_qdrant(client, collection_name, limit=10000):
 
 def is_meaningful(text):
     text = text.strip()
-    if re.fullmatch(r'[^a-zA-Zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễ'
+    if re.fullmatch(r'[^a-zA-Zà��ạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễ'
                     r'ìíịỉĩòóọỏõôồốộổỗơờớợởỡ'
-                    r'ùúụủũưừứựửữỳýỵỷỹđ\s]+', text):
+                    r'ùúụủũưừứựửữỳýỵỷ��đ\s]+', text):
         return False
     if text.isdigit():
         return False
@@ -106,7 +106,7 @@ def fallback_response(client, collection_name):
     return "Xin lỗi, tôi chưa hiểu ý bạn. Bạn có thể diễn đạt lại không?"
 
 # ==== Hybrid Matching: Fuzzy, Keyword, Semantic (Qdrant) ====
-def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_each=10, semantic_threshold=0.7):
+def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_each=10, semantic_threshold=0.7, hybrid_threshold=0.8):
     if not is_meaningful(user_input):
         return fallback_response(client, collection_name)
 
@@ -183,12 +183,28 @@ def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_eac
     if not combined:
         return fallback_response(client, collection_name)
 
-    # ==== 5. Tính điểm tổng hợp và chọn tốt nhất ====
+    # ==== 5. Tính điểm tổng hợp và áp dụng hybrid threshold ====
+    final_candidates = []
     for c in combined:
-        c["hybrid_score"] = (c["score_fuzzy"] + c["score_semantic"]) / 2
+        # Tính hybrid score dựa trên số điểm thực sự có
+        scores = []
+        if c["score_fuzzy"] > 0:
+            scores.append(c["score_fuzzy"])
+        if c["score_semantic"] > 0:
+            scores.append(c["score_semantic"])
 
-    combined.sort(key=lambda x: x["hybrid_score"], reverse=True)
-    return combined[0]["answer"]
+        c["hybrid_score"] = sum(scores) / len(scores) if scores else 0
+
+        # Chỉ giữ lại các candidates có hybrid_score >= hybrid_threshold
+        if c["hybrid_score"] >= hybrid_threshold:
+            final_candidates.append(c)
+
+    # Nếu không có candidate nào đạt threshold, trả về fallback
+    if not final_candidates:
+        return fallback_response(client, collection_name)
+
+    final_candidates.sort(key=lambda x: x["hybrid_score"], reverse=True)
+    return final_candidates[0]["answer"]
 
 # ==== FastAPI API ====
 class QueryRequest(BaseModel):
