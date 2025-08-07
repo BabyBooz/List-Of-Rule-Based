@@ -106,7 +106,7 @@ def fallback_response(client, collection_name):
     return "Xin lỗi, tôi chưa hiểu ý bạn. Bạn có thể diễn đạt lại không?"
 
 # ==== Hybrid Matching: Fuzzy, Keyword, Semantic (Qdrant) ====
-def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_each=10, semantic_threshold=0.7, hybrid_threshold=0.8):
+def hybrid_matching_qdrant(user_input, client, collection_name, model, top_k_each=10, semantic_threshold=0.7, hybrid_threshold=0.3):
     if not is_meaningful(user_input):
         return fallback_response(client, collection_name)
 
